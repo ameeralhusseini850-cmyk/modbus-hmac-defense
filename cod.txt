@@ -1,0 +1,351 @@
+"""
+PROJECT_DEMO.py  -  ALL-IN-ONE (run everything from IDLE)
+=========================================================
+KKKT6323 Cryptography & Cybersecurity
+Securing Modbus/TCP command injection with an HMAC-SHA256 wrapper.
+
+This SINGLE self-contained file runs the whole project from Python:
+    STAGE 1  Live demonstration  (legit ACCEPTED / attacks REJECTED / baseline EXECUTED)
+    STAGE 2  Unit tests          (6 security tests)
+    STAGE 3  Benchmark           (latency, throughput, overhead, defense accuracy)
+             + saves 3 comparison charts into a "results" folder.
+
+HOW TO RUN IN IDLE:
+    1. Right-click this file -> "Edit with IDLE"  (or open IDLE -> File -> Open)
+    2. In the IDLE editor:  Run  ->  Run Module   (or press F5)
+    3. All results print in the IDLE Shell window.
+
+(matplotlib is only needed for STAGE 3 charts:  pip install matplotlib)
+"""
+
+import hmac
+import hashlib
+import os
+import struct
+import time
+import statistics
+from collections import deque
+
+
+# ===========================================================================
+#  CORE:  HMAC WRAPPER   (M = C || N || T || HMAC(K, C||N||T))
+# ===========================================================================
+NONCE_SIZE = 16
+TS_SIZE = 8
+TAG_SIZE = 32
+HEADER_OVERHEAD = NONCE_SIZE + TS_SIZE + TAG_SIZE      # 56 bytes
+
+
+class ReplayCache:
+    def __init__(self, maxlen=10000):
+        self._order = deque(maxlen=maxlen)
+        self._set = set()
+
+    def seen(self, nonce):
+        return nonce in self._set
+
+    def add(self, nonce):
+        if len(self._order) == self._order.maxlen and self._order:
+            self._set.discard(self._order[0])
+        self._order.append(nonce)
+        self._set.add(nonce)
+
+
+class HmacWrapper:
+    def __init__(self, key, freshness_window_ms=5000):
+        if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
+            raise ValueError("Key must be at least 16 bytes.")
+        self.key = bytes(key)
+        self.freshness_window_ms = freshness_window_ms
+        self.replay_cache = ReplayCache()
+
+    @staticmethod
+    def _now_ms():
+        return int(time.time() * 1000)
+
+    def _tag(self, c, n, t):
+        return hmac.new(self.key, c + n + t, hashlib.sha256).digest()
+
+    def sign(self, command):
+        if isinstance(command, str):
+            command = command.encode()
+        n = os.urandom(NONCE_SIZE)
+        t = struct.pack(">Q", self._now_ms())
+        return command + n + t + self._tag(command, n, t)
+
+    def verify(self, message):
+        if len(message) < HEADER_OVERHEAD:
+            return False, "malformed"
+        tag = message[-TAG_SIZE:]
+        t = message[-(TAG_SIZE + TS_SIZE):-TAG_SIZE]
+        n = message[-(TAG_SIZE + TS_SIZE + NONCE_SIZE):-(TAG_SIZE + TS_SIZE)]
+        c = message[:-(TAG_SIZE + TS_SIZE + NONCE_SIZE)]
+        if not hmac.compare_digest(self._tag(c, n, t), tag):
+            return False, "bad_tag"
+        if abs(self._now_ms() - struct.unpack(">Q", t)[0]) > self.freshness_window_ms:
+            return False, "stale"
+        if self.replay_cache.seen(n):
+            return False, "replay"
+        self.replay_cache.add(n)
+        return True, c
+
+
+# ===========================================================================
+#  Simulated actuators
+# ===========================================================================
+SHARED_KEY = b"this_is_a_shared_secret_key_32b!"
+WRONG_KEY = b"attacker_does_not_know_the_key!!"
+
+
+class SecureActuator:
+    def __init__(self, key):
+        self.wrapper = HmacWrapper(key)
+        self.valve = 0
+
+    def receive(self, message):
+        ok, result = self.wrapper.verify(message)
+        if ok:
+            text = result.decode(errors="replace")
+            if text.startswith("SET:"):
+                self.valve = int(text[4:])
+                return f"[ACCEPT] authentic command -> valve = {self.valve}%"
+            return "[ALERT ] authentic but invalid setpoint dropped"
+        return f"[ALERT ] command rejected -> reason = {result}"
+
+
+class BaselineActuator:
+    def __init__(self):
+        self.valve = 0
+
+    def receive(self, command):
+        text = command.decode(errors="replace")
+        if text.startswith("SET:"):
+            self.valve = int(text[4:])
+            return f"[EXEC] command executed -> valve = {self.valve}%"
+        return "[ERR ] invalid command"
+
+
+def banner(title):
+    print("\n" + "=" * 62)
+    print(f" {title}")
+    print("=" * 62)
+
+
+# ===========================================================================
+#  STAGE 1:  LIVE DEMONSTRATION
+# ===========================================================================
+def stage1_demo():
+    banner("STAGE 1  -  LIVE DEMONSTRATION")
+    master = HmacWrapper(SHARED_KEY)
+    actuator = SecureActuator(SHARED_KEY)
+
+    print("\n PART 1  Legitimate master (signed with correct key):")
+    for cmd in ["SET:20", "SET:35", "SET:50", "SET:10"]:
+        print(f"   MASTER sends {cmd:8s} ->  {actuator.receive(master.sign(cmd))}")
+
+    print("\n PART 2  Attacker vs secure actuator (no shared key):")
+    forged = HmacWrapper(WRONG_KEY).sign(b"SET:100")
+    print(f"   [INJECT] forged 'SET:100'      ->  {actuator.receive(forged)}")
+    tampered = bytearray(HmacWrapper(WRONG_KEY).sign(b"SET:20"))
+    tampered[0] ^= 0x01
+    print(f"   [TAMPER] altered command byte  ->  {actuator.receive(bytes(tampered))}")
+    captured = master.sign(b"SET:50")
+    actuator.receive(captured)
+    print(f"   [REPLAY] resent captured frame ->  {actuator.receive(captured)}")
+
+    print("\n PART 3  Same attack vs UNPROTECTED baseline (no HMAC):")
+    baseline = BaselineActuator()
+    print(f"   [INJECT] forged 'SET:100'      ->  {baseline.receive(b'SET:100')}")
+    print("\n >> Secure: authentic ACCEPTED, all attacks REJECTED.")
+    print(" >> Baseline: forged command EXECUTED (vulnerable).")
+
+
+# ===========================================================================
+#  STAGE 2:  UNIT TESTS
+# ===========================================================================
+def stage2_tests():
+    banner("STAGE 2  -  UNIT TESTS")
+    KEY = b"unit_test_shared_secret_key_32b!"
+    results = []
+
+    def check(name, condition):
+        results.append(condition)
+        print(f"   {'PASS' if condition else 'FAIL'}  {name}")
+
+    w = HmacWrapper(KEY)
+    ok, cmd = w.verify(w.sign(b"SET:20"))
+    check("genuine_command_accepted", ok and cmd == b"SET:20")
+
+    w = HmacWrapper(KEY)
+    m = bytearray(w.sign(b"SET:20")); m[0] ^= 0x01
+    ok, reason = w.verify(bytes(m))
+    check("tampered_command_rejected", (not ok) and reason == "bad_tag")
+
+    ok, reason = HmacWrapper(KEY).verify(HmacWrapper(WRONG_KEY).sign(b"SET:100"))
+    check("wrong_key_rejected", (not ok) and reason == "bad_tag")
+
+    w = HmacWrapper(KEY)
+    msg = w.sign(b"SET:50")
+    ok1, _ = w.verify(msg)
+    ok2, reason = w.verify(msg)
+    check("replay_rejected", ok1 and (not ok2) and reason == "replay")
+
+    w = HmacWrapper(KEY, freshness_window_ms=50)
+    msg = w.sign(b"SET:30")
+    time.sleep(0.1)
+    ok, reason = w.verify(msg)
+    check("stale_message_rejected", (not ok) and reason == "stale")
+
+    w = HmacWrapper(KEY)
+    check("overhead_is_fixed",
+          len(w.sign(b"SET:20")) - len(b"SET:20") == HEADER_OVERHEAD)
+
+    print(f"\n   {sum(results)}/{len(results)} tests passed.")
+
+
+# ===========================================================================
+#  STAGE 3:  BENCHMARK + CHARTS
+# ===========================================================================
+def stage3_benchmark():
+    banner("STAGE 3  -  BENCHMARK (Equilibrium Test)")
+    import time as _t
+    import tracemalloc
+    KEY = b"benchmark_shared_secret_key_32b!"
+    N = 5000
+    COMMAND = b"SET:42"
+
+    # secure path (wall-clock latency + CPU time)
+    ws, wv = HmacWrapper(KEY), HmacWrapper(KEY)
+    sec = []
+    cpu0 = _t.process_time()
+    for i in range(N):
+        cmd = COMMAND + str(i).encode()
+        t0 = time.perf_counter()
+        ok, _ = wv.verify(ws.sign(cmd))
+        t1 = time.perf_counter()
+        sec.append((t1 - t0) * 1000.0)
+    cpu_secure = (_t.process_time() - cpu0) / N * 1e6   # microseconds/command
+
+    # baseline path
+    base = []
+    cpu0 = _t.process_time()
+    for i in range(N):
+        cmd = COMMAND + str(i).encode()
+        t0 = time.perf_counter()
+        _ = cmd
+        t1 = time.perf_counter()
+        base.append((t1 - t0) * 1000.0)
+    cpu_base = (_t.process_time() - cpu0) / N * 1e6      # microseconds/command
+
+    def summ(lat):
+        s = sorted(lat)
+        total = sum(lat) / 1000.0
+        return (statistics.mean(lat), statistics.median(lat),
+                s[int(len(s) * 0.95)], len(lat) / total if total else 0)
+
+    sm, smd, sp95, sth = summ(sec)
+    bm, bmd, bp95, bth = summ(base)
+
+    # ---- Memory overhead: extra memory held by the wrapper (replay cache) ----
+    tracemalloc.start()
+    before = tracemalloc.take_snapshot()
+    mem_wrapper = HmacWrapper(KEY)
+    for i in range(N):
+        mem_wrapper.verify(mem_wrapper.sign(COMMAND + str(i).encode()))
+    after = tracemalloc.take_snapshot()
+    mem_kb = sum(s.size_diff for s in after.compare_to(before, 'filename')) / 1024.0
+    tracemalloc.stop()
+
+    # ---- Data utility: is the delivered command recovered bit-exact? ----
+    du_ok = 0
+    du_s, du_v = HmacWrapper(KEY), HmacWrapper(KEY)
+    for i in range(N):
+        original = COMMAND + str(i).encode()
+        ok, recovered = du_v.verify(du_s.sign(original))
+        if ok and recovered == original:
+            du_ok += 1
+    data_utility = 100.0 * du_ok / N
+
+    # ---- Packet loss: legitimate commands successfully delivered ----
+    delivered = 0
+    pl_s, pl_v = HmacWrapper(KEY), HmacWrapper(KEY)
+    for i in range(N):
+        ok, _ = pl_v.verify(pl_s.sign(COMMAND + str(i).encode()))
+        delivered += ok
+    packet_loss = 100.0 * (N - delivered) / N   # over a reliable TCP channel
+
+    # defense accuracy
+    good = HmacWrapper(KEY)
+    atk = HmacWrapper(WRONG_KEY)
+    blocked = total = 0
+    for i in range(1000):
+        ok, _ = good.verify(atk.sign(b"F" + str(i).encode()))
+        total += 1; blocked += (not ok)
+    for i in range(1000):
+        mm = bytearray(good.sign(b"T" + str(i).encode())); mm[0] ^= 0x01
+        ok, _ = good.verify(bytes(mm))
+        total += 1; blocked += (not ok)
+    for i in range(1000):
+        mm = good.sign(b"R" + str(i).encode())
+        good.verify(mm)
+        ok, _ = good.verify(mm)
+        total += 1; blocked += (not ok)
+    accuracy = 100.0 * blocked / total
+
+    raw, secsz = len(COMMAND), len(COMMAND) + HEADER_OVERHEAD
+
+    print(f"\n   {'Metric':<26}{'Baseline':>14}{'Secure(HMAC)':>16}")
+    print("   " + "-" * 56)
+    print(f"   {'Mean latency (ms)':<26}{bm:>14.5f}{sm:>16.5f}")
+    print(f"   {'Median latency (ms)':<26}{bmd:>14.5f}{smd:>16.5f}")
+    print(f"   {'p95 latency (ms)':<26}{bp95:>14.5f}{sp95:>16.5f}")
+    print(f"   {'Throughput (cmd/s)':<26}{bth:>14.0f}{sth:>16.0f}")
+    print(f"   {'CPU time (us/cmd)':<26}{cpu_base:>14.3f}{cpu_secure:>16.3f}")
+    print(f"   {'Msg size (bytes)':<26}{raw:>14d}{secsz:>16d}")
+    print(f"   {'Packet loss (%)':<26}{0.0:>14.1f}{packet_loss:>16.1f}")
+    print(f"   {'Data utility (%)':<26}{100.0:>14.1f}{data_utility:>16.1f}")
+    print("   " + "-" * 56)
+    print(f"   Added mean latency  : {sm - bm:.5f} ms/command")
+    print(f"   CPU overhead        : {cpu_secure - cpu_base:.3f} us/command")
+    print(f"   Memory overhead     : {mem_kb:.1f} KB (replay cache, {N} nonces)")
+    print(f"   Packet loss         : {packet_loss:.1f}% (reliable TCP channel)")
+    print(f"   Data utility        : {data_utility:.1f}% (command recovered bit-exact)")
+    print(f"   Defense accuracy    : {accuracy:.1f}% of attacks blocked")
+
+    # charts - DISPLAYED in pop-up windows so you can view and save them yourself
+    try:
+        import matplotlib.pyplot as plt
+
+        def bar(labels, vals, title, ylabel):
+            fig = plt.figure(figsize=(5, 4))
+            bars = plt.bar(labels, vals, color=["#8892b0", "#2a9d8f"])
+            plt.title(title); plt.ylabel(ylabel)
+            for b, v in zip(bars, vals):
+                plt.text(b.get_x() + b.get_width() / 2, b.get_height(),
+                         f"{v:.4g}", ha="center", va="bottom", fontsize=9)
+            plt.tight_layout()
+            return fig
+
+        L = ["Baseline", "Secure (HMAC)"]
+        bar(L, [bm, sm], "Mean Latency per Command", "ms")
+        bar(L, [bth, sth], "Throughput", "cmd/s")
+        bar(L, [raw, secsz], "Per-Message Size", "bytes")
+
+        print("\n   Opening 3 chart windows...")
+        print("   In each window, click the SAVE icon (floppy disk) to save it.")
+        plt.show()   # <-- shows all three windows; you save each one yourself
+    except ImportError:
+        print("\n   (matplotlib not installed - skipping charts.")
+        print("    Install with:  pip install matplotlib )")
+
+
+# ===========================================================================
+if __name__ == "__main__":
+    print("#" * 62)
+    print("#  HMAC-PROTECTED MODBUS/TCP  -  FULL PROJECT (all-in-one)")
+    print("#  KKKT6323 Cryptography & Cybersecurity")
+    print("#" * 62)
+    stage1_demo()
+    stage2_tests()
+    stage3_benchmark()
+    banner("DONE  -  all stages complete")
